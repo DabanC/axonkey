@@ -305,13 +305,13 @@ impl AudioServiceManager {
     }
 
     #[cfg(all(windows, not(test)))]
-    pub(crate) fn take_voice_taps(
+    pub(crate) fn take_voice_edges(
         &self,
         instance_id: &str,
         since: std::time::Instant,
-    ) -> std::collections::VecDeque<std::time::Instant> {
+    ) -> std::collections::VecDeque<(std::time::Instant, bool)> {
         self.service(Some(instance_id))
-            .map(|service| service.take_voice_taps(since))
+            .map(|service| service.take_voice_edges(since))
             .unwrap_or_default()
     }
 }

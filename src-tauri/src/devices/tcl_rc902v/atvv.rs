@@ -441,6 +441,7 @@ pub(crate) struct SessionStats {
 pub(crate) struct AtvvSession {
     state: SessionState,
     interaction_model: InteractionModel,
+    chromecast: bool,
     recording_mode: RecordingMode,
     capabilities: Option<Capabilities>,
     active_codec: AdpcmCodec,
@@ -467,6 +468,7 @@ impl Default for AtvvSession {
         Self {
             state: SessionState::Disconnected,
             interaction_model: InteractionModel::Htt,
+            chromecast: false,
             recording_mode: RecordingMode::Hold,
             capabilities: None,
             active_codec: AdpcmCodec::Adpcm16k,
@@ -491,6 +493,14 @@ impl Default for AtvvSession {
 }
 
 impl AtvvSession {
+    #[cfg(windows)]
+    pub(crate) fn chromecast() -> Self {
+        Self {
+            chromecast: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn on_request_click() -> Self {
         Self {
             interaction_model: InteractionModel::OnRequest,
@@ -546,7 +556,10 @@ impl AtvvSession {
         self.state = SessionState::Negotiating;
         self.negotiating_since = Some(now);
         SessionAction {
-            tx_commands: vec![if self.interaction_model == InteractionModel::OnRequest {
+            tx_commands: vec![if self.chromecast {
+                // Chromecast A0 只请求 16 kHz ADPCM，按下与松开均由遥控器上报。
+                vec![0x0a, 1, 0, 0, 2, 3]
+            } else if self.interaction_model == InteractionModel::OnRequest {
                 AtvvV10::get_caps_with_models(0x00).to_vec()
             } else {
                 AtvvV10::get_caps().to_vec()
@@ -885,6 +898,9 @@ impl AtvvSession {
             return;
         };
         let version = caps.version;
+        if self.chromecast && self.active_stream_id == Some(stream_id) {
+            return;
+        }
         let was_mic_open_pending = std::mem::replace(&mut self.mic_open_pending, false);
 
         if reason != self.interaction_model as u8 {
@@ -1020,7 +1036,11 @@ impl AtvvSession {
 
     fn on_audio_stop(&mut self, reason: u8, now: Instant, out: &mut SessionAction) {
         // A delayed AUDIO_STOP(reason=0x00) acknowledging an earlier MIC_CLOSE must not kill a newly opened stream.
-        if reason == 0x00 && self.active_stream_id.is_some() && self.closing_stream_id.is_none() {
+        if !self.chromecast
+            && reason == 0x00
+            && self.active_stream_id.is_some()
+            && self.closing_stream_id.is_none()
+        {
             return;
         }
         self.closing_stream_id = None;

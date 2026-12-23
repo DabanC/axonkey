@@ -468,6 +468,7 @@ mod tests {
                 "tclRc902n",
                 "tclRc902v",
                 "rmfTx800c",
+                "googleChromecast",
             ]
         } else if cfg!(target_os = "macos") {
             vec![
