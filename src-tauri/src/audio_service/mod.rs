@@ -41,14 +41,19 @@ pub(crate) fn clamp_gain_db(gain: i16) -> i16 {
     gain.clamp(AUDIO_GAIN_MIN_DB, AUDIO_GAIN_MAX_DB)
 }
 
+pub(crate) mod atvv;
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub(crate) mod diagnostics;
 #[cfg(target_os = "macos")]
 pub(crate) mod signal_monitor;
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 use self::AudioService as PlatformAudioService;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 use crate::devices::xiaomi_remote::voice::AudioService as PlatformAudioService;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use self::windows::AudioService as PlatformAudioService;
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub struct AudioService;

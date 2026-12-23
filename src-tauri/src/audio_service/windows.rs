@@ -1,10 +1,10 @@
-use super::atvv::AtvvDecoder;
-use crate::audio_service::{clamp_gain_db, diagnostics::AudioDiagnostics, AudioServiceStatus};
-use crate::devices::cmiot_a15::recording::RecordingMode;
-use crate::devices::tcl_rc902v::atvv::{
+use super::atvv::{
     approved_rc902_service_id, hex_bytes, upsample_8k_to_16k, AtvvSession as Rc902vAtvvSession,
     SessionAction as Rc902vSessionAction, SessionEvent as Rc902vSessionEvent,
 };
+use crate::audio_service::{clamp_gain_db, diagnostics::AudioDiagnostics, AudioServiceStatus};
+use crate::devices::cmiot_a15::recording::RecordingMode;
+use crate::devices::xiaomi_remote::voice::AtvvDecoder;
 use crate::windows_runtime::BluetoothRequest;
 use crate::windows_vmic::{self, AudioSource, DriverSnapshot};
 use std::{

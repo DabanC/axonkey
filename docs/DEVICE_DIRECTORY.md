@@ -90,18 +90,22 @@ src-tauri/src/devices/
   device_descriptor.rs          SVG 元数据入口解析和校验
   descriptor_registry.rs        16 款内置描述符 + 云端同步 + 本机 custom-devices/ 注册表
   engine.rs                     通用报告解码、状态分组与轴/扳机滞回阈值
-  xiaomi_remote/                RC003 入口与 voice/{mod,atvv,windows,macos}.rs
+  xiaomi_remote/                RC003 入口与 voice/{mod,atvv,macos}.rs
   cmiot_a15/                    CMIOT-A15 音频会话、录音控制、FC 分片重组、G.722.1（siren.rs）与 README.md
   obe_rcu_r5/                   OBE-RCU-R5 描述符与加密 SBC 语音解码（voice.rs）
   tcl_rc802a/                   TCL RC802A 描述符、ICO 语音与回归测试（README.md / tests.rs）
   tcl_rc902n/                   TCL RC902N 描述符与说明（README.md）
-  tcl_rc902v/                   TCL RC902V 描述符、ATVV HTT 语音（atvv.rs）与说明（README.md）
+  tcl_rc902v/                   TCL RC902V 描述符与说明（README.md）
   hisense_rcf3b65/              Hisense RCF3B65 描述符与回归测试
   phicomm_db1_r/                斐讯 DB1-R 描述符与回归测试
   oneplus_rc_001a/              OnePlus RC-001A 描述符与回归测试
   kivo_k18_lite/                Kivo K18 Lite 描述符与 OLED 点阵字体/绘制（font.rs）
   xbox/                         Xbox 真实报告回归测试（#[cfg(test)]）
   xm_bt_29/                     XM-BT-29 回归测试（#[cfg(test)]）
+
+src-tauri/src/audio_service/
+  atvv.rs                       ATVV 会话、控制报文与 IMA ADPCM 解码
+  windows.rs                    Windows GATT 连接与虚拟麦克风转发
 
 src-tauri/src/commands/
   mod.rs                        Tauri 命令模块聚合
