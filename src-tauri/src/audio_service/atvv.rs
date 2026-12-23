@@ -1,4 +1,4 @@
-//! Google Voice over BLE (ATVV), IMA ADPCM decoder, and PCM/WAV sink for TCL and Sony remotes.
+//! 多款遥控器共享的 ATVV 会话、IMA ADPCM 解码和 PCM 输出。
 use crate::devices::cmiot_a15::recording::RecordingMode;
 use std::time::{Duration, Instant};
 
@@ -139,12 +139,12 @@ impl std::fmt::Display for AtvvError {
             Self::NoSupportedCodec(mask) => {
                 write!(
                     f,
-                    "TCL RC902 offered no supported ADPCM codec (mask=0x{mask:02x})"
+                    "ATVV remote offered no supported ADPCM codec (mask=0x{mask:02x})"
                 )
             }
             Self::InvalidFrameSize => write!(
                 f,
-                "TCL RC902 reported invalid ATVV frame_size (must be in 1..={MAX_ATVV_FRAME_SIZE})"
+                "ATVV remote reported invalid ATVV frame_size (must be in 1..={MAX_ATVV_FRAME_SIZE})"
             ),
         }
     }
@@ -387,14 +387,14 @@ impl ControlEvent {
 
 pub(crate) fn describe_mic_open_error(code: u16) -> String {
     match code {
-        0x0f02 => "RC902V MIC_OPEN_ERROR 0x0F02: remote is not active".into(),
+        0x0f02 => "ATVV MIC_OPEN_ERROR 0x0F02: remote is not active".into(),
         0x0f03 => {
-            "RC902V MIC_OPEN_ERROR 0x0F03: audio notifications are not enabled (check AUDIO CCCD)"
+            "ATVV MIC_OPEN_ERROR 0x0F03: audio notifications are not enabled (check AUDIO CCCD)"
                 .into()
         }
-        0x0f80 => "RC902V MIC_OPEN_ERROR 0x0F80: PTT/HTT voice session already active".into(),
-        0x0fff => "RC902V MIC_OPEN_ERROR 0x0FFF: remote internal microphone error".into(),
-        other => format!("RC902V MIC_OPEN_ERROR 0x{other:04X}"),
+        0x0f80 => "ATVV MIC_OPEN_ERROR 0x0F80: PTT/HTT voice session already active".into(),
+        0x0fff => "ATVV MIC_OPEN_ERROR 0x0FFF: remote internal microphone error".into(),
+        other => format!("ATVV MIC_OPEN_ERROR 0x{other:04X}"),
     }
 }
 
@@ -438,10 +438,16 @@ pub(crate) struct SessionStats {
     pub dropped_non_streaming_packets: usize,
 }
 
+pub(crate) struct SessionProfile {
+    pub model: InteractionModel,
+    pub caps_request: [u8; 6],
+    pub ignore_duplicate_start: bool,
+    pub accept_unsolicited_stop: bool,
+}
+
 pub(crate) struct AtvvSession {
     state: SessionState,
-    interaction_model: InteractionModel,
-    chromecast: bool,
+    profile: SessionProfile,
     recording_mode: RecordingMode,
     capabilities: Option<Capabilities>,
     active_codec: AdpcmCodec,
@@ -463,13 +469,33 @@ pub(crate) struct AtvvSession {
     stats: SessionStats,
 }
 
+impl SessionProfile {
+    fn recording_mode(&self) -> RecordingMode {
+        if self.model == InteractionModel::OnRequest {
+            RecordingMode::Click
+        } else {
+            RecordingMode::Hold
+        }
+    }
+}
+
 impl Default for AtvvSession {
     fn default() -> Self {
+        Self::with_profile(SessionProfile {
+            model: InteractionModel::Htt,
+            caps_request: AtvvV10::get_caps(),
+            ignore_duplicate_start: false,
+            accept_unsolicited_stop: false,
+        })
+    }
+}
+
+impl AtvvSession {
+    pub(crate) fn with_profile(profile: SessionProfile) -> Self {
         Self {
             state: SessionState::Disconnected,
-            interaction_model: InteractionModel::Htt,
-            chromecast: false,
-            recording_mode: RecordingMode::Hold,
+            recording_mode: profile.recording_mode(),
+            profile,
             capabilities: None,
             active_codec: AdpcmCodec::Adpcm16k,
             active_stream_id: None,
@@ -490,23 +516,14 @@ impl Default for AtvvSession {
             stats: SessionStats::default(),
         }
     }
-}
-
-impl AtvvSession {
-    #[cfg(windows)]
-    pub(crate) fn chromecast() -> Self {
-        Self {
-            chromecast: true,
-            ..Self::default()
-        }
-    }
 
     pub(crate) fn on_request_click() -> Self {
-        Self {
-            interaction_model: InteractionModel::OnRequest,
-            recording_mode: RecordingMode::Click,
-            ..Self::default()
-        }
+        Self::with_profile(SessionProfile {
+            model: InteractionModel::OnRequest,
+            caps_request: AtvvV10::get_caps_with_models(0x00),
+            ignore_duplicate_start: false,
+            accept_unsolicited_stop: false,
+        })
     }
 
     #[cfg(test)]
@@ -528,11 +545,7 @@ impl AtvvSession {
         _mode: RecordingMode,
         _now: Instant,
     ) -> SessionAction {
-        self.recording_mode = if self.interaction_model == InteractionModel::OnRequest {
-            RecordingMode::Click
-        } else {
-            RecordingMode::Hold
-        };
+        self.recording_mode = self.profile.recording_mode();
         SessionAction::default()
     }
 
@@ -556,14 +569,7 @@ impl AtvvSession {
         self.state = SessionState::Negotiating;
         self.negotiating_since = Some(now);
         SessionAction {
-            tx_commands: vec![if self.chromecast {
-                // Chromecast A0 只请求 16 kHz ADPCM，按下与松开均由遥控器上报。
-                vec![0x0a, 1, 0, 0, 2, 3]
-            } else if self.interaction_model == InteractionModel::OnRequest {
-                AtvvV10::get_caps_with_models(0x00).to_vec()
-            } else {
-                AtvvV10::get_caps().to_vec()
-            }],
+            tx_commands: vec![self.profile.caps_request.to_vec()],
             events: Vec::new(),
         }
     }
@@ -629,7 +635,7 @@ impl AtvvSession {
             ControlEvent::Unknown { opcode, raw } => {
                 log::debug!(
                     target: "axonkey::audio",
-                    "RC902V unhandled ATVV CTL opcode=0x{opcode:02x} len={} hex={}",
+                    "Unhandled ATVV CTL opcode=0x{opcode:02x} len={} hex={}",
                     raw.len(),
                     hex_bytes(&raw)
                 );
@@ -745,7 +751,7 @@ impl AtvvSession {
             self.negotiating_since = None;
             self.state = SessionState::Error;
             out.events.push(SessionEvent::Error(
-                "TCL RC902 ATVV capability negotiation timed out waiting for CAPS_RESP".into(),
+                "ATVV capability negotiation timed out waiting for CAPS_RESP".into(),
             ));
             return out;
         }
@@ -774,7 +780,7 @@ impl AtvvSession {
                     out.events.append(&mut closed.events);
                 }
                 out.events.push(SessionEvent::Error(
-                    "TCL RC902 voice stream timed out without receiving audio packets".into(),
+                    "ATVV remote voice stream timed out without receiving audio packets".into(),
                 ));
                 return out;
             }
@@ -833,7 +839,7 @@ impl AtvvSession {
         };
         self.active_codec = preferred_codec;
         self.capabilities = Some(caps.clone());
-        if caps.version != ProtocolVersion::V10 || caps.model != self.interaction_model {
+        if caps.version != ProtocolVersion::V10 || caps.model != self.profile.model {
             let error = AtvvError::UnsupportedModel {
                 version: caps.version,
                 raw_model: caps.raw_model,
@@ -898,23 +904,23 @@ impl AtvvSession {
             return;
         };
         let version = caps.version;
-        if self.chromecast && self.active_stream_id == Some(stream_id) {
+        if self.profile.ignore_duplicate_start && self.active_stream_id == Some(stream_id) {
             return;
         }
         let was_mic_open_pending = std::mem::replace(&mut self.mic_open_pending, false);
 
-        if reason != self.interaction_model as u8 {
+        if reason != self.profile.model as u8 {
             out.tx_commands.push(encode_mic_close(version, stream_id));
             out.events.push(SessionEvent::Error(format!(
                 "ATVV rejected AUDIO_START reason=0x{reason:02x} stream_id={stream_id} for model=0x{:02x}",
-                self.interaction_model as u8
+                self.profile.model as u8
             )));
             return;
         }
         let Some(codec) = AdpcmCodec::from_wire(raw_codec) else {
             out.tx_commands.push(encode_mic_close(version, stream_id));
             out.events.push(SessionEvent::Error(format!(
-                "TCL RC902 started unsupported ADPCM codec=0x{raw_codec:02x}"
+                "ATVV remote started unsupported ADPCM codec=0x{raw_codec:02x}"
             )));
             return;
         };
@@ -1036,7 +1042,7 @@ impl AtvvSession {
 
     fn on_audio_stop(&mut self, reason: u8, now: Instant, out: &mut SessionAction) {
         // A delayed AUDIO_STOP(reason=0x00) acknowledging an earlier MIC_CLOSE must not kill a newly opened stream.
-        if !self.chromecast
+        if !self.profile.accept_unsolicited_stop
             && reason == 0x00
             && self.active_stream_id.is_some()
             && self.closing_stream_id.is_none()
@@ -1375,12 +1381,9 @@ impl AudioSink for WavSink {
     }
 }
 
-/// Filters Windows GATT `AB5E0001` service paths for a bound TCL RC902N/RC902V instance.
-///
-/// RC902N and RC902V share VID 0x0417 / PID 0x0304, so a bound 12-hex Bluetooth
-/// address from the verified instance is always required.
+/// 仅接入已绑定蓝牙地址的 ATVV 服务，避免同型号的另一只遥控器触发录音。
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn approved_rc902_service_id(
+pub(crate) fn approved_atvv_service_id(
     kind: &str,
     id: &str,
     target_bluetooth_address: Option<&str>,
@@ -1754,24 +1757,24 @@ mod tests {
         let address_only =
             r"\\?\BTHLEDevice#{ab5e0001-5a21-4f05-bc7d-af01f617b664}_Dev_A1B2C3D4E5F6#device";
         for kind in ["tclRc902n", "tclRc902v"] {
-            assert!(!approved_rc902_service_id(kind, pnp_id, None));
-            assert!(approved_rc902_service_id(
+            assert!(!approved_atvv_service_id(kind, pnp_id, None));
+            assert!(approved_atvv_service_id(
                 kind,
                 pnp_id,
                 Some("A1:B2:C3:D4:E5:F6")
             ));
-            assert!(!approved_rc902_service_id(
+            assert!(!approved_atvv_service_id(
                 kind,
                 pnp_id,
                 Some("00:11:22:33:44:55")
             ));
-            assert!(!approved_rc902_service_id(
+            assert!(!approved_atvv_service_id(
                 kind,
                 &pnp_id.replace("010417", "012717"),
                 Some("A1:B2:C3:D4:E5:F6")
             ));
-            assert!(!approved_rc902_service_id(kind, address_only, None));
-            assert!(approved_rc902_service_id(
+            assert!(!approved_atvv_service_id(kind, address_only, None));
+            assert!(approved_atvv_service_id(
                 kind,
                 address_only,
                 Some("a1:b2:c3:d4:e5:f6")
@@ -1782,17 +1785,17 @@ mod tests {
             let pnp_045e = format!(
                 r"\\?\BTHLEDevice#{{ab5e0001-5a21-4f05-bc7d-af01f617b664}}_Dev_VID&{vid_token}_PID&0040_REV&0001_A1B2C3D4E5F6#device"
             );
-            assert!(approved_rc902_service_id(
+            assert!(approved_atvv_service_id(
                 "tclRc902v",
                 &pnp_045e,
                 Some("A1:B2:C3:D4:E5:F6")
             ));
-            assert!(!approved_rc902_service_id(
+            assert!(!approved_atvv_service_id(
                 "tclRc902v",
                 &pnp_045e,
                 Some("00:11:22:33:44:55")
             ));
-            assert!(!approved_rc902_service_id(
+            assert!(!approved_atvv_service_id(
                 "tclRc902n",
                 &pnp_045e,
                 Some("A1:B2:C3:D4:E5:F6")

@@ -1056,7 +1056,7 @@ export const deviceDescriptors = {
       }
     ],
     "voice": {
-      "engine": "tcl-rc902v-atvv",
+      "engine": "google-chromecast-atvv",
       "transport": "gatt",
       "triggerModes": [
         "hold"

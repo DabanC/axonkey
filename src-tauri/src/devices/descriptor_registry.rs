@@ -18,7 +18,7 @@ pub(crate) const KINDS: &[&str] = &[
     "tclRc902n",
     "tclRc902v",
     "rmfTx800c",
-    "googleChromecast",
+    super::google_chromecast::KIND,
     "hisenseRcf3b65",
     "phicommDb1R",
     "oneplusRc001a",
@@ -802,7 +802,7 @@ pub(crate) fn bundled_descriptor_for_kind(kind: &str) -> Option<&'static DeviceD
         "tclRc902n" => crate::devices::tcl_rc902n::descriptor(),
         "tclRc902v" => crate::devices::tcl_rc902v::descriptor(),
         "rmfTx800c" => rmf_tx800c(),
-        "googleChromecast" => google_chromecast(),
+        super::google_chromecast::KIND => super::google_chromecast::descriptor(),
         "hisenseRcf3b65" => crate::devices::hisense_rcf3b65::descriptor(),
         "phicommDb1R" => crate::devices::phicomm_db1_r::descriptor(),
         "oneplusRc001a" => crate::devices::oneplus_rc_001a::descriptor(),
@@ -874,14 +874,6 @@ fn xbox() -> Option<&'static DeviceDescriptor> {
     static DESCRIPTOR: OnceLock<Option<DeviceDescriptor>> = OnceLock::new();
     load(
         include_str!("../../../public/device-descriptors/xbox.svg"),
-        &DESCRIPTOR,
-    )
-}
-
-fn google_chromecast() -> Option<&'static DeviceDescriptor> {
-    static DESCRIPTOR: OnceLock<Option<DeviceDescriptor>> = OnceLock::new();
-    load(
-        include_str!("../../../public/device-descriptors/google-chromecast.svg"),
         &DESCRIPTOR,
     )
 }
@@ -994,6 +986,13 @@ pub(crate) fn original_usage(kind: &str, key: &str) -> Option<(u16, u16)> {
 
 pub(crate) fn voice_engine(kind: &str) -> Option<&'static str> {
     Some(&descriptor_for_kind(kind)?.voices.first()?.engine)
+}
+
+pub(crate) fn uses_gatt_voice(kind: &str) -> bool {
+    matches!(
+        voice_engine(kind),
+        Some("rc003-atvv" | "tcl-rc902v-atvv" | super::google_chromecast::VOICE_ENGINE)
+    )
 }
 
 pub(crate) fn voice_key(kind: &str) -> Option<&'static str> {
@@ -1619,70 +1618,6 @@ mod tests {
             assert!(!descriptor.inputs.is_empty(), "missing inputs for {kind}");
             assert!(!descriptor.reports.is_empty(), "missing reports for {kind}");
         }
-    }
-
-    #[test]
-    fn chromecast_a0_matches_and_decodes_physical_buttons() {
-        let kind = "googleChromecast";
-        let descriptor = bundled_descriptor_for_kind(kind).unwrap();
-        assert_eq!(
-            derive_kind_from_device_id(&descriptor.id).as_deref(),
-            Some(kind)
-        );
-        assert!(matches_information(
-            kind,
-            0x18d1,
-            0x9450,
-            Some("A0"),
-            Some("Google Inc."),
-            None
-        ));
-        assert!(!matches_information(
-            kind,
-            0x18d1,
-            0x9450,
-            Some("A3"),
-            Some("Google Inc."),
-            None
-        ));
-        assert!(matches_bluetooth_vendor_source(
-            kind,
-            0x18d1,
-            0x9450,
-            Some(1)
-        ));
-        assert!(!matches_bluetooth_vendor_source(
-            kind,
-            0x18d1,
-            0x9450,
-            Some(2)
-        ));
-        assert_eq!(voice_key(kind), Some("google-chromecast.voice"));
-        let mut engine = DescriptorEngine::default();
-        for (key, code) in [
-            ("power", 1),
-            ("up", 3),
-            ("down", 4),
-            ("left", 5),
-            ("right", 6),
-            ("center", 7),
-            ("mute", 8),
-            ("home", 10),
-            ("back", 11),
-            ("volumeUp", 12),
-            ("volumeDown", 13),
-            ("youtube", 14),
-            ("netflix", 15),
-            ("input", 17),
-        ] {
-            let id = format!("google-chromecast.{key}");
-            assert_eq!(
-                engine.accept(descriptor, &[1, code, 0]),
-                [(id.clone(), true)]
-            );
-            assert_eq!(engine.accept(descriptor, &[1, 0, 0]), [(id, false)]);
-        }
-        assert!(engine.accept(descriptor, &[4, 3, 2, 26]).is_empty());
     }
 
     #[test]

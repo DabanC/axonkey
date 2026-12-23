@@ -1337,17 +1337,19 @@ fn rc902_voice(
 fn gatt_voice_input(
     context: &QuarborContext,
 ) -> Option<&'static crate::devices::device_descriptor::InputDescriptor> {
+    let descriptor = context.descriptor?;
+    if let Some(input) = crate::devices::google_chromecast::voice::input(descriptor) {
+        return Some(input);
+    }
+    if context.device_kind.as_deref() != Some("rmfTx800c") {
+        return None;
+    }
     let voice = rc902_voice(context)?;
-    context.descriptor?.inputs.iter().find(|input| {
+    descriptor.inputs.iter().find(|input| {
         input.id == voice.trigger_key
             && input.target.is_some()
             && input.sources.iter().any(|source| {
-                source.report == "voice-control"
-                    && match source.field.as_deref() {
-                        Some("start-search") => context.device_kind.as_deref() == Some("rmfTx800c"),
-                        Some("audio-active") => true,
-                        _ => false,
-                    }
+                source.report == "voice-control" && source.field.as_deref() == Some("start-search")
             })
     })
 }

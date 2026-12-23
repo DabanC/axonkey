@@ -1,9 +1,10 @@
 use super::atvv::{
-    approved_rc902_service_id, hex_bytes, upsample_8k_to_16k, AtvvSession as Rc902vAtvvSession,
-    SessionAction as Rc902vSessionAction, SessionEvent as Rc902vSessionEvent,
+    approved_atvv_service_id, hex_bytes, upsample_8k_to_16k, AtvvSession, SessionAction,
+    SessionEvent,
 };
 use crate::audio_service::{clamp_gain_db, diagnostics::AudioDiagnostics, AudioServiceStatus};
 use crate::devices::cmiot_a15::recording::RecordingMode;
+use crate::devices::google_chromecast;
 use crate::devices::xiaomi_remote::voice::AtvvDecoder;
 use crate::windows_runtime::BluetoothRequest;
 use crate::windows_vmic::{self, AudioSource, DriverSnapshot};
@@ -58,19 +59,7 @@ impl GattRemoteKind {
             "tclRc902n" => Self::TclRc902n,
             "tclRc902v" => Self::TclRc902v,
             "rmfTx800c" => Self::SonyRmfTx800c,
-            "googleChromecast" => Self::Chromecast,
-            // 保留已在采集工作台绑定的同型号设备与按键配置。
-            _ if crate::devices::descriptor_registry::voice_engine(kind)
-                == Some("tcl-rc902v-atvv")
-                && crate::devices::descriptor_registry::matches_bluetooth_vendor_source(
-                    kind,
-                    0x18d1,
-                    0x9450,
-                    Some(1),
-                ) =>
-            {
-                Self::Chromecast
-            }
+            _ if google_chromecast::voice::matches(kind) => Self::Chromecast,
             _ => Self::Rc003,
         }
     }
@@ -97,7 +86,7 @@ impl GattRemoteKind {
             Self::TclRc902n => "tclRc902n",
             Self::TclRc902v => "tclRc902v",
             Self::SonyRmfTx800c => "rmfTx800c",
-            Self::Chromecast => "googleChromecast",
+            Self::Chromecast => google_chromecast::KIND,
         }
     }
 
@@ -142,9 +131,9 @@ struct Shared {
     status: Mutex<AudioServiceStatus>,
     protocol: Mutex<VoiceProtocolState>,
     decoder: Mutex<AtvvDecoder>,
-    rc902v_session: Mutex<Rc902vAtvvSession>,
-    rc902v_command_tx: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
-    rc902v_resample_prev: Mutex<Option<i16>>,
+    atvv_session: Mutex<AtvvSession>,
+    atvv_command_tx: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    atvv_resample_prev: Mutex<Option<i16>>,
     voice_edges: Mutex<VecDeque<(Instant, bool)>>,
     source: AudioSource,
     input: Mutex<()>,
@@ -168,13 +157,13 @@ impl Shared {
             status: Mutex::new(AudioServiceStatus::default()),
             protocol: Mutex::new(protocol),
             decoder: Mutex::new(AtvvDecoder::default()),
-            rc902v_session: Mutex::new(match remote_kind {
-                GattRemoteKind::SonyRmfTx800c => Rc902vAtvvSession::on_request_click(),
-                GattRemoteKind::Chromecast => Rc902vAtvvSession::chromecast(),
-                _ => Rc902vAtvvSession::default(),
+            atvv_session: Mutex::new(match remote_kind {
+                GattRemoteKind::SonyRmfTx800c => AtvvSession::on_request_click(),
+                GattRemoteKind::Chromecast => google_chromecast::voice::session(),
+                _ => AtvvSession::default(),
             }),
-            rc902v_command_tx: Mutex::new(None),
-            rc902v_resample_prev: Mutex::new(None),
+            atvv_command_tx: Mutex::new(None),
+            atvv_resample_prev: Mutex::new(None),
             voice_edges: Mutex::new(VecDeque::new()),
             source: windows_vmic::source(),
             input: Mutex::new(()),
@@ -267,7 +256,7 @@ impl Shared {
         if let Ok(mut decoder) = self.decoder.lock() {
             decoder.reset_session();
         }
-        if let Ok(mut prev) = self.rc902v_resample_prev.lock() {
+        if let Ok(mut prev) = self.atvv_resample_prev.lock() {
             *prev = None;
         }
         if let Ok(mut protocol) = self.protocol.lock() {
@@ -285,12 +274,12 @@ impl Shared {
         });
     }
 
-    fn dispatch_rc902v_action(&self, action: Rc902vSessionAction) {
-        apply_rc902v_events(self, action.events);
+    fn dispatch_atvv_action(&self, action: SessionAction) {
+        apply_atvv_events(self, action.events);
         if action.tx_commands.is_empty() {
             return;
         }
-        if let Ok(guard) = self.rc902v_command_tx.lock() {
+        if let Ok(guard) = self.atvv_command_tx.lock() {
             if let Some(tx) = guard.as_ref() {
                 for command in action.tx_commands {
                     let _ = tx.send(command);
@@ -454,34 +443,31 @@ impl AudioService {
     }
 
     pub(crate) fn set_recording_mode(&self, mode: RecordingMode) {
-        if !self.shared.remote_kind.uses_atvv_session()
-            || self.shared.remote_kind == GattRemoteKind::Chromecast
-        {
+        if !self.shared.remote_kind.uses_atvv_session() {
             return;
         }
         let action = self
             .shared
-            .rc902v_session
+            .atvv_session
             .lock()
             .map(|mut session| session.set_recording_mode(mode, Instant::now()))
             .unwrap_or_default();
-        self.shared.dispatch_rc902v_action(action);
+        self.shared.dispatch_atvv_action(action);
     }
 
     pub(crate) fn handle_voice_key_edge(&self, pressed: bool) {
         if !self.shared.remote_kind.uses_atvv_session()
-            || self.shared.remote_kind == GattRemoteKind::Chromecast
             || !self.shared.enabled.load(Ordering::Acquire)
         {
             return;
         }
         let action = self
             .shared
-            .rc902v_session
+            .atvv_session
             .lock()
             .map(|mut session| session.on_voice_key_edge(pressed, Instant::now()))
             .unwrap_or_default();
-        self.shared.dispatch_rc902v_action(action);
+        self.shared.dispatch_atvv_action(action);
     }
 
     pub(crate) fn take_voice_edges(&self, since: Instant) -> VecDeque<(Instant, bool)> {
@@ -648,7 +634,7 @@ impl VoiceConnection {
         if let Ok(mut decoder) = shared.decoder.lock() {
             decoder.reset_session();
         }
-        if let Ok(mut prev) = shared.rc902v_resample_prev.lock() {
+        if let Ok(mut prev) = shared.atvv_resample_prev.lock() {
             *prev = None;
         }
         shared.reset_rc003_output();
@@ -669,7 +655,7 @@ impl VoiceConnection {
             }
         };
         let (command_tx, commands) = mpsc::channel();
-        let rc902_tx = shared
+        let atvv_tx = shared
             .remote_kind
             .uses_atvv_session()
             .then(|| command_tx.clone());
@@ -689,7 +675,7 @@ impl VoiceConnection {
                 &connection.audio,
                 Arc::clone(&shared),
                 "audio packets",
-                move |shared, bytes| handle_rc902v_audio_packet(shared, bytes, &audio_tx),
+                move |shared, bytes| handle_atvv_audio_packet(shared, bytes, &audio_tx),
             )?);
             connection.control_token = Some(watch_packets(
                 &connection.control,
@@ -698,7 +684,7 @@ impl VoiceConnection {
                 move |shared, bytes| {
                     let audio_available = shared.remote_kind != GattRemoteKind::SonyRmfTx800c
                         || shared.driver_connected();
-                    handle_rc902v_control_packet(shared, bytes, &command_tx, audio_available);
+                    handle_atvv_control_packet(shared, bytes, &command_tx, audio_available);
                 },
             )?);
         } else {
@@ -725,7 +711,7 @@ impl VoiceConnection {
         if shared.remote_kind.uses_atvv_session() {
             let label = shared.remote_kind.label();
             let action = shared
-                .rc902v_session
+                .atvv_session
                 .lock()
                 .map(|mut session| session.begin_negotiation(Instant::now()))
                 .unwrap_or_default();
@@ -738,8 +724,8 @@ impl VoiceConnection {
                 );
                 write_characteristic(&connection.transmit, &command, &request)?;
             }
-            if let Ok(mut slot) = shared.rc902v_command_tx.lock() {
-                *slot = rc902_tx;
+            if let Ok(mut slot) = shared.atvv_command_tx.lock() {
+                *slot = atvv_tx;
             }
         } else {
             write_characteristic(
@@ -774,7 +760,7 @@ impl VoiceConnection {
             }
             if shared.remote_kind.uses_atvv_session() {
                 let polled = shared
-                    .rc902v_session
+                    .atvv_session
                     .lock()
                     .map(|mut session| {
                         if shared.remote_kind == GattRemoteKind::SonyRmfTx800c
@@ -787,7 +773,7 @@ impl VoiceConnection {
                         session.poll_timers(Instant::now())
                     })
                     .unwrap_or_default();
-                apply_rc902v_events(shared, polled.events);
+                apply_atvv_events(shared, polled.events);
                 for command in polled.tx_commands {
                     log::debug!(
                         target: "axonkey::audio",
@@ -822,12 +808,12 @@ impl VoiceConnection {
     }
 
     fn close(&mut self, shared: &Shared) {
-        if let Ok(mut slot) = shared.rc902v_command_tx.lock() {
+        if let Ok(mut slot) = shared.atvv_command_tx.lock() {
             *slot = None;
         }
         let close_commands = if shared.remote_kind.uses_atvv_session() {
             let (commands, events) = shared
-                .rc902v_session
+                .atvv_session
                 .lock()
                 .ok()
                 .map(|mut session| {
@@ -839,7 +825,7 @@ impl VoiceConnection {
                     (close_cmds, disconnected.events)
                 })
                 .unwrap_or_default();
-            apply_rc902v_events(shared, events);
+            apply_atvv_events(shared, events);
             commands
         } else {
             shared
@@ -919,7 +905,7 @@ fn find_remote(
         };
         let id_text = id.to_string();
         let approved = if remote_kind.uses_atvv_session() {
-            approved_rc902_service_id(
+            approved_atvv_service_id(
                 remote_kind.descriptor_kind(),
                 &id_text,
                 target_bluetooth_address,
@@ -938,7 +924,7 @@ fn find_remote(
             // A service can be shared with the HID side of the remote. The
             // default sharing mode is left unspecified by Windows and can
             // produce a null object (reported as HRESULT 0) on those paths.
-            let service = request.run("RC003 voice service open", || {
+            let service = request.run("ATVV voice service open", || {
                 GattDeviceService::FromIdWithSharingModeAsync(
                     &id,
                     GattSharingMode::SharedReadAndWrite,
@@ -1006,26 +992,26 @@ fn find_characteristic(
     request: &BluetoothRequest<'_>,
 ) -> Result<GattCharacteristic, String> {
     let result = request
-        .run(&format!("RC003 {name} discovery"), || {
+        .run(&format!("ATVV {name} discovery"), || {
             service.GetCharacteristicsForUuidAsync(uuid)
         })
-        .map_err(|error| format!("Cannot discover the RC003 {name} characteristic: {error}"))?;
+        .map_err(|error| format!("Cannot discover the ATVV {name} characteristic: {error}"))?;
     if result
         .Status()
-        .map_err(|error| format!("Cannot read RC003 {name} discovery status: {error}"))?
+        .map_err(|error| format!("Cannot read ATVV {name} discovery status: {error}"))?
         != GattCommunicationStatus::Success
     {
-        return Err(format!("RC003 {name} characteristic is unreachable"));
+        return Err(format!("ATVV {name} characteristic is unreachable"));
     }
     let characteristics = result
         .Characteristics()
-        .map_err(|error| format!("Cannot read RC003 {name} characteristic: {error}"))?;
+        .map_err(|error| format!("Cannot read ATVV {name} characteristic: {error}"))?;
     if characteristics.Size().unwrap_or_default() == 0 {
-        return Err(format!("RC003 {name} characteristic was not found"));
+        return Err(format!("ATVV {name} characteristic was not found"));
     }
     characteristics
         .GetAt(0)
-        .map_err(|error| format!("Cannot open RC003 {name} characteristic: {error}"))
+        .map_err(|error| format!("Cannot open ATVV {name} characteristic: {error}"))
 }
 
 fn enable_notifications(
@@ -1035,21 +1021,21 @@ fn enable_notifications(
 ) -> Result<(), String> {
     let properties = characteristic
         .CharacteristicProperties()
-        .map_err(|error| format!("Cannot read RC003 {name} properties: {error}"))?;
+        .map_err(|error| format!("Cannot read ATVV {name} properties: {error}"))?;
     let value = if properties.contains(GattCharacteristicProperties::Notify) {
         GattClientCharacteristicConfigurationDescriptorValue::Notify
     } else if properties.contains(GattCharacteristicProperties::Indicate) {
         GattClientCharacteristicConfigurationDescriptorValue::Indicate
     } else {
-        return Err(format!("RC003 {name} characteristic cannot notify"));
+        return Err(format!("ATVV {name} characteristic cannot notify"));
     };
     let status = request
-        .run(&format!("RC003 {name} subscription"), || {
+        .run(&format!("ATVV {name} subscription"), || {
             characteristic.WriteClientCharacteristicConfigurationDescriptorAsync(value)
         })
-        .map_err(|error| format!("Cannot subscribe to RC003 {name}: {error}"))?;
+        .map_err(|error| format!("Cannot subscribe to ATVV {name}: {error}"))?;
     if status != GattCommunicationStatus::Success {
-        return Err(format!("RC003 {name} subscription failed: {status:?}"));
+        return Err(format!("ATVV {name} subscription failed: {status:?}"));
     }
     Ok(())
 }
@@ -1068,19 +1054,19 @@ fn write_characteristic(
         .map_err(|error| format!("Cannot finalize GATT data: {error}"))?;
     let properties = characteristic
         .CharacteristicProperties()
-        .map_err(|error| format!("Cannot read RC003 transmit properties: {error}"))?;
+        .map_err(|error| format!("Cannot read ATVV transmit properties: {error}"))?;
     let option = if properties.contains(GattCharacteristicProperties::WriteWithoutResponse) {
         GattWriteOption::WriteWithoutResponse
     } else {
         GattWriteOption::WriteWithResponse
     };
     let status = request
-        .run("RC003 voice command", || {
+        .run("ATVV voice command", || {
             characteristic.WriteValueWithOptionAsync(&buffer, option)
         })
-        .map_err(|error| format!("Cannot write RC003 voice command: {error}"))?;
+        .map_err(|error| format!("Cannot write ATVV voice command: {error}"))?;
     if status != GattCommunicationStatus::Success {
-        return Err(format!("RC003 voice command failed: {status:?}"));
+        return Err(format!("ATVV voice command failed: {status:?}"));
     }
     Ok(())
 }
@@ -1099,7 +1085,7 @@ fn watch_packets(
             match event_bytes(args) {
                 Ok(bytes) => handle(&shared, &bytes),
                 Err(error) => {
-                    log::warn!(target: "axonkey::audio", "Cannot read RC003 voice notification: {error}")
+                    log::warn!(target: "axonkey::audio", "Cannot read ATVV voice notification: {error}")
                 }
             }
             Ok(())
@@ -1107,7 +1093,7 @@ fn watch_packets(
     );
     characteristic
         .ValueChanged(&handler)
-        .map_err(|error| format!("Cannot watch RC003 {name}: {error}"))
+        .map_err(|error| format!("Cannot watch ATVV {name}: {error}"))
 }
 
 fn event_bytes(args: &GattValueChangedEventArgs) -> windows::core::Result<Vec<u8>> {
@@ -1278,7 +1264,7 @@ fn handle_audio_packet(shared: &Shared, bytes: &[u8]) {
     }
 }
 
-fn handle_rc902v_control_packet(
+fn handle_atvv_control_packet(
     shared: &Shared,
     bytes: &[u8],
     command_tx: &mpsc::Sender<Vec<u8>>,
@@ -1301,25 +1287,25 @@ fn handle_rc902v_control_packet(
         hex_bytes(bytes)
     );
     let action = shared
-        .rc902v_session
+        .atvv_session
         .lock()
         .map(|mut session| {
             session.handle_control_with_audio(bytes, Instant::now(), audio_available)
         })
         .unwrap_or_default();
-    apply_rc902v_events(shared, action.events);
+    apply_atvv_events(shared, action.events);
     for command in action.tx_commands {
         let _ = command_tx.send(command);
     }
 }
 
-fn handle_rc902v_audio_packet(shared: &Shared, bytes: &[u8], command_tx: &mpsc::Sender<Vec<u8>>) {
+fn handle_atvv_audio_packet(shared: &Shared, bytes: &[u8], command_tx: &mpsc::Sender<Vec<u8>>) {
     if bytes.is_empty() {
         return;
     }
     let label = shared.remote_kind.label();
     let (action, stats) = shared
-        .rc902v_session
+        .atvv_session
         .lock()
         .map(|mut session| {
             let action = session.handle_audio(bytes, Instant::now());
@@ -1333,20 +1319,20 @@ fn handle_rc902v_audio_packet(shared: &Shared, bytes: &[u8], command_tx: &mpsc::
             bytes.len()
         );
     }
-    apply_rc902v_events(shared, action.events);
+    apply_atvv_events(shared, action.events);
     for command in action.tx_commands {
         let _ = command_tx.send(command);
     }
 }
 
-fn apply_rc902v_events(shared: &Shared, events: Vec<Rc902vSessionEvent>) {
+fn apply_atvv_events(shared: &Shared, events: Vec<SessionEvent>) {
     let label = shared.remote_kind.label();
     for event in events {
         match event {
-            Rc902vSessionEvent::VoiceTap(at) => {
+            SessionEvent::VoiceTap(at) => {
                 shared.queue_voice_edges(at, &[true, false]);
             }
-            Rc902vSessionEvent::Capabilities(caps) => {
+            SessionEvent::Capabilities(caps) => {
                 log::info!(
                     target: "axonkey::audio",
                     "{label} CAPS_RESP: version=0x{:04x} codecs=0x{:02x} model=0x{:02x} frame_size={} extra=0x{:02x} vendor_len={}",
@@ -1362,11 +1348,11 @@ fn apply_rc902v_events(shared: &Shared, events: Vec<Rc902vSessionEvent>) {
                     status.error = None;
                 });
             }
-            Rc902vSessionEvent::SessionStarted {
+            SessionEvent::SessionStarted {
                 stream_id,
                 sample_rate,
             } => {
-                if let Ok(mut prev) = shared.rc902v_resample_prev.lock() {
+                if let Ok(mut prev) = shared.atvv_resample_prev.lock() {
                     *prev = None;
                 }
                 shared.reset_rc003_output();
@@ -1381,7 +1367,7 @@ fn apply_rc902v_events(shared: &Shared, events: Vec<Rc902vSessionEvent>) {
                     "{label} ATVV voice forwarding started: stream_id={stream_id} sample_rate={sample_rate}"
                 );
             }
-            Rc902vSessionEvent::PcmChunk {
+            SessionEvent::PcmChunk {
                 sample_rate,
                 samples,
             } => {
@@ -1393,7 +1379,7 @@ fn apply_rc902v_events(shared: &Shared, events: Vec<Rc902vSessionEvent>) {
                 });
                 if sample_rate == 8_000 {
                     let upsampled = shared
-                        .rc902v_resample_prev
+                        .atvv_resample_prev
                         .lock()
                         .map(|mut prev| upsample_8k_to_16k(&samples, &mut prev))
                         .unwrap_or_default();
@@ -1404,9 +1390,9 @@ fn apply_rc902v_events(shared: &Shared, events: Vec<Rc902vSessionEvent>) {
                     shared.enqueue_pcm(false, &samples);
                 }
             }
-            Rc902vSessionEvent::SessionStopped { stream_id, reason } => {
+            SessionEvent::SessionStopped { stream_id, reason } => {
                 let stats = shared
-                    .rc902v_session
+                    .atvv_session
                     .lock()
                     .map(|session| session.stats())
                     .unwrap_or_default();
@@ -1422,7 +1408,7 @@ fn apply_rc902v_events(shared: &Shared, events: Vec<Rc902vSessionEvent>) {
                     stats.sync_gaps
                 );
             }
-            Rc902vSessionEvent::Error(message) => {
+            SessionEvent::Error(message) => {
                 log::warn!(target: "axonkey::audio", "{message}");
                 shared.update_status(|status| {
                     status.forwarding = false;
@@ -1430,7 +1416,7 @@ fn apply_rc902v_events(shared: &Shared, events: Vec<Rc902vSessionEvent>) {
                     status.error = Some(message);
                 });
             }
-            Rc902vSessionEvent::Disconnected => {
+            SessionEvent::Disconnected => {
                 if shared.remote_kind == GattRemoteKind::SonyRmfTx800c {
                     shared.voice_edges.lock().unwrap().clear();
                 }
@@ -1453,7 +1439,7 @@ fn wait_or_stop(shared: &Shared, duration: Duration, refresh: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::{
-        approved_remote_service_id, handle_rc902v_audio_packet, handle_rc902v_control_packet, mpsc,
+        approved_remote_service_id, handle_atvv_audio_packet, handle_atvv_control_packet, mpsc,
         AudioService, GattRemoteKind, Instant, Ordering, RecordingMode, Shared,
     };
     use crate::windows_vmic::{DriverSnapshot, DriverStatus};
@@ -1636,7 +1622,7 @@ mod tests {
         let since = Instant::now();
         audio
             .shared
-            .rc902v_session
+            .atvv_session
             .lock()
             .unwrap()
             .begin_negotiation(since);
@@ -1644,15 +1630,15 @@ mod tests {
         let mut search = [0; 20];
         search[0] = 0x08;
 
-        handle_rc902v_control_packet(&audio.shared, &search, &tx, false);
+        handle_atvv_control_packet(&audio.shared, &search, &tx, false);
         assert!(audio.take_voice_edges(since).is_empty());
-        handle_rc902v_control_packet(
+        handle_atvv_control_packet(
             &audio.shared,
             &[0x0b, 1, 0, 2, 0, 0, 0xa0, 0, 0],
             &tx,
             false,
         );
-        handle_rc902v_control_packet(&audio.shared, &search, &tx, false);
+        handle_atvv_control_packet(&audio.shared, &search, &tx, false);
         assert_eq!(
             audio
                 .take_voice_edges(since)
@@ -1664,10 +1650,10 @@ mod tests {
         assert!(audio.take_voice_edges(since).is_empty());
         assert!(rx.try_recv().is_err());
 
-        handle_rc902v_control_packet(&audio.shared, &search, &tx, false);
+        handle_atvv_control_packet(&audio.shared, &search, &tx, false);
         audio.set_enabled(false);
         assert!(audio.take_voice_edges(since).is_empty());
-        handle_rc902v_control_packet(&audio.shared, &search, &tx, false);
+        handle_atvv_control_packet(&audio.shared, &search, &tx, false);
         audio.set_enabled(true);
         assert!(audio.take_voice_edges(since).is_empty());
     }
@@ -1679,20 +1665,20 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let now = Instant::now();
         let init = {
-            let mut session = shared.rc902v_session.lock().unwrap();
+            let mut session = shared.atvv_session.lock().unwrap();
             session.set_recording_mode(RecordingMode::Hold, now);
             session.begin_negotiation(now)
         };
         assert_eq!(init.tx_commands, [vec![0x0a, 0x01, 0, 0, 0x03, 0]]);
-        handle_rc902v_control_packet(&shared, &[0x0b, 0x01, 0, 0x02, 0, 0, 0xa0, 0, 0], &tx, true);
-        handle_rc902v_control_packet(&shared, &[0x08], &tx, true);
+        handle_atvv_control_packet(&shared, &[0x0b, 0x01, 0, 0x02, 0, 0, 0xa0, 0, 0], &tx, true);
+        handle_atvv_control_packet(&shared, &[0x08], &tx, true);
         assert_eq!(rx.try_recv().unwrap(), vec![0x0c, 0]);
-        handle_rc902v_control_packet(&shared, &[0x04, 0, 0x02, 0], &tx, true);
-        handle_rc902v_audio_packet(&shared, &[0; 160], &tx);
+        handle_atvv_control_packet(&shared, &[0x04, 0, 0x02, 0], &tx, true);
+        handle_atvv_audio_packet(&shared, &[0; 160], &tx);
         assert!(shared.status.lock().unwrap().forwarding);
         assert_eq!(shared.source.queued_samples(), 320);
 
-        handle_rc902v_control_packet(&shared, &[0x08], &tx, true);
+        handle_atvv_control_packet(&shared, &[0x08], &tx, true);
         assert_eq!(rx.try_recv().unwrap(), vec![0x0d, 0]);
         assert!(!shared.status.lock().unwrap().forwarding);
         assert_eq!(shared.source.queued_samples(), 0);
@@ -1705,11 +1691,7 @@ mod tests {
         let shared = &audio.shared;
         let since = Instant::now();
         let (tx, rx) = mpsc::channel();
-        let init = shared
-            .rc902v_session
-            .lock()
-            .unwrap()
-            .begin_negotiation(since);
+        let init = shared.atvv_session.lock().unwrap().begin_negotiation(since);
         assert_eq!(init.tx_commands, [vec![0x0a, 1, 0, 0, 2, 3]]);
         let edges = || {
             audio
@@ -1718,14 +1700,14 @@ mod tests {
                 .map(|(_, down)| down)
                 .collect::<Vec<_>>()
         };
-        let control = |bytes: &[u8]| handle_rc902v_control_packet(shared, bytes, &tx, true);
+        let control = |bytes: &[u8]| handle_atvv_control_packet(shared, bytes, &tx, true);
         control(&[0x0b, 1, 0, 2, 3, 0, 128, 0, 0]);
         control(&[0x08]);
         assert!(edges().is_empty());
         control(&[4, 3, 2, 26]);
-        handle_rc902v_audio_packet(shared, &[0x77; 64], &tx);
+        handle_atvv_audio_packet(shared, &[0x77; 64], &tx);
         control(&[4, 3, 2, 26]);
-        handle_rc902v_audio_packet(shared, &[0x77; 64], &tx);
+        handle_atvv_audio_packet(shared, &[0x77; 64], &tx);
         assert_eq!(edges(), [true]);
         assert!(audio.status_with_driver(ready_driver()).forwarding);
         assert_eq!(shared.source.queued_samples(), 256);
@@ -1736,8 +1718,8 @@ mod tests {
         assert!(rx.try_recv().is_err());
         control(&[4, 3, 2, 129]);
         assert_eq!(edges(), [true]);
-        let events = shared.rc902v_session.lock().unwrap().disconnect().events;
-        super::apply_rc902v_events(shared, events);
+        let events = shared.atvv_session.lock().unwrap().disconnect().events;
+        super::apply_atvv_events(shared, events);
         assert_eq!(edges(), [false]);
         assert!(!audio.status_with_driver(ready_driver()).forwarding);
     }
@@ -1751,10 +1733,10 @@ mod tests {
                 .shared
                 .update_status(|status| status.bluetooth_connected = true);
             let (tx, rx) = mpsc::channel();
-            *audio.shared.rc902v_command_tx.lock().unwrap() = Some(tx.clone());
+            *audio.shared.atvv_command_tx.lock().unwrap() = Some(tx.clone());
             let init = audio
                 .shared
-                .rc902v_session
+                .atvv_session
                 .lock()
                 .unwrap()
                 .begin_negotiation(Instant::now());
@@ -1764,7 +1746,7 @@ mod tests {
             );
 
             // Synthetic CAPS_RESP (v1.0, 16k ADPCM, HTT model=0x03, frame_size=160).
-            handle_rc902v_control_packet(
+            handle_atvv_control_packet(
                 &audio.shared,
                 &[0x0b, 0x01, 0x00, 0x02, 0x03, 0x00, 0xa0, 0x01, 0x00],
                 &tx,
@@ -1773,15 +1755,15 @@ mod tests {
             assert_eq!(audio.status_with_driver(ready_driver()).state, "ready");
 
             // Stray audio before AUDIO_START must be dropped without starting forwarding.
-            handle_rc902v_audio_packet(&audio.shared, &[0x7f; 160], &tx);
+            handle_atvv_audio_packet(&audio.shared, &[0x7f; 160], &tx);
             assert!(!audio.status_with_driver(ready_driver()).forwarding);
             assert_eq!(audio.shared.source.queued_samples(), 0);
 
             // Hold mode: AUDIO_START(reason=0x03) -> PCM -> remote AUDIO_STOP on release.
             audio.handle_voice_key_edge(true);
-            handle_rc902v_control_packet(&audio.shared, &[0x04, 0x03, 0x02, 0x05], &tx, true);
+            handle_atvv_control_packet(&audio.shared, &[0x04, 0x03, 0x02, 0x05], &tx, true);
             assert!(audio.shared.recording_indicator.is_active());
-            handle_rc902v_audio_packet(&audio.shared, &[0x7f; 160], &tx);
+            handle_atvv_audio_packet(&audio.shared, &[0x7f; 160], &tx);
             assert_eq!(audio.shared.source.queued_samples(), 320);
             assert!(audio.status_with_driver(ready_driver()).forwarding);
 
@@ -1790,7 +1772,7 @@ mod tests {
             assert!(audio.shared.recording_indicator.is_active());
             assert!(audio.status_with_driver(ready_driver()).forwarding);
             assert_eq!(audio.shared.source.queued_samples(), 320);
-            handle_rc902v_control_packet(&audio.shared, &[0x00, 0x02], &tx, true);
+            handle_atvv_control_packet(&audio.shared, &[0x00, 0x02], &tx, true);
             assert!(!audio.shared.recording_indicator.is_active());
             assert!(!audio.status_with_driver(ready_driver()).forwarding);
             assert_eq!(audio.shared.source.queued_samples(), 0);

@@ -26,7 +26,7 @@ test('Chromecast A0 保留 14 个普通按键和独立的按住说话键', () =>
   const remote = deviceDescriptors['google-chromecast']
   assert.equal(remote.inputs.length, 15)
   assert.ok(remote.inputs.some(input => input.id === 'google-chromecast.voice' && input.icon === 'mic'))
-  assert.deepEqual(remote.voice, { engine: 'tcl-rc902v-atvv', transport: 'gatt', triggerModes: ['hold'] })
+  assert.deepEqual(remote.voice, { engine: 'google-chromecast-atvv', transport: 'gatt', triggerModes: ['hold'] })
 })
 
 test('Sony RMF-TX800C retains its stable inputs and uses click-only GATT voice', () => {

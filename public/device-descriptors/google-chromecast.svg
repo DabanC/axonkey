@@ -9,7 +9,7 @@
       </ak:identity>
       <ak:reports>
         <ak:report id="captured-buttons" direction="input" report-id="0x01" length="3" encoding="bit-field" prefix="0x01" state-group="captured-buttons" />
-        <ak:report id="voice-control" direction="input" encoding="gatt-stream" transport="bluetooth-gatt" engine="tcl-rc902v-atvv" />
+        <ak:report id="voice-control" direction="input" encoding="gatt-stream" transport="bluetooth-gatt" engine="google-chromecast-atvv" />
       </ak:reports>
       <ak:inputs>
         <ak:input id="google-chromecast.up" label="方向上键" short="上" icon="up" kind="button" target="#key-up" order="0" original="false" binding="captured"><ak:source report="captured-buttons" offset="1" bit="0" width="8" equals="0x03"/><ak:hid-capture version="1" press="01 03 00" press-length="3" release="01 00 00" release-length="3"/></ak:input>
@@ -30,7 +30,7 @@
       </ak:inputs>
       <ak:capabilities>
         <ak:voice id="voice" trigger-key="google-chromecast.voice"
-                  transport="gatt" engine="tcl-rc902v-atvv" trigger-modes="hold"
+                  transport="gatt" engine="google-chromecast-atvv" trigger-modes="hold"
                   service="AB5E0001-5A21-4F05-BC7D-AF01F617B664"
                   transmit="AB5E0002-5A21-4F05-BC7D-AF01F617B664"
                   audio="AB5E0003-5A21-4F05-BC7D-AF01F617B664"
